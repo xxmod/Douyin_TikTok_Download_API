@@ -35,6 +35,7 @@
 
 import asyncio  # 异步I/O
 import os  # 系统操作
+import re  # 正则匹配
 import time  # 时间操作
 from urllib.parse import urlencode, quote  # URL编码
 import yaml  # 配置文件
@@ -70,6 +71,98 @@ except Exception:
     config = {}
 
 
+_POST_DETAIL_DROP_KEYS = (
+    "from_user_page",
+    "locate_query",
+    "need_time_list",
+    "pc_libra_divert",
+    "publish_video_strategy_type",
+    "show_live_replay_strategy",
+    "time_list_query",
+    "whale_cut_token",
+)
+
+
+def _build_client_hint_headers(user_agent: str) -> dict:
+    """根据 User-Agent 构造与 Chrome 指纹一致的 Client Hints 请求头。"""
+    match = re.search(r"Chrome/(\d+)", user_agent)
+    if not match:
+        return {}
+    major = match.group(1)
+    headers = {
+        "sec-ch-ua": f'"Not)A;Brand";v="99", "Chromium";v="{major}", "Google Chrome";v="{major}"',
+        "sec-ch-ua-mobile": "?0",
+    }
+    ua_lower = user_agent.lower()
+    if "windows" in ua_lower:
+        headers["sec-ch-ua-platform"] = '"Windows"'
+    elif "macintosh" in ua_lower or "mac os" in ua_lower:
+        headers["sec-ch-ua-platform"] = '"macOS"'
+    elif "linux" in ua_lower or "x11" in ua_lower:
+        headers["sec-ch-ua-platform"] = '"Linux"'
+    return headers
+
+
+def _sync_profile_params(params_dict: dict, user_agent: str) -> dict:
+    """使查询参数中的浏览器与系统指纹字段与 User-Agent 保持一致。"""
+    updates = {}
+    for name, pattern, engine in (
+        ("Chrome", r"Chrome/([\d.]+)", "Blink"),
+        ("Firefox", r"Firefox/([\d.]+)", "Gecko"),
+        ("Safari", r"Version/([\d.]+).*?Safari/", "WebKit"),
+    ):
+        match = re.search(pattern, user_agent)
+        if match:
+            version = match.group(1)
+            updates.update(
+                {
+                    "browser_name": name,
+                    "browser_version": version,
+                    "engine_name": engine,
+                    "engine_version": version,
+                }
+            )
+            break
+
+    ua_lower = user_agent.lower()
+    if "windows" in ua_lower:
+        nt_match = re.search(r"Windows NT ([\d.]+)", user_agent)
+        nt_ver = nt_match.group(1) if nt_match else "10.0"
+        updates.update(
+            {
+                "os_name": "Windows",
+                "os_version": "10" if nt_ver.startswith("10") else nt_ver,
+                "browser_platform": "Win32",
+            }
+        )
+    elif "macintosh" in ua_lower or "mac os" in ua_lower:
+        mac_match = re.search(r"Mac OS X ([\d_]+)", user_agent)
+        mac_ver = mac_match.group(1).replace("_", ".") if mac_match else "10.15.7"
+        updates.update(
+            {
+                "os_name": "Mac OS",
+                "os_version": mac_ver,
+                "browser_platform": "MacIntel",
+            }
+        )
+    elif "linux" in ua_lower or "x11" in ua_lower:
+        updates.update(
+            {
+                "os_name": "Linux",
+                "os_version": "x86_64",
+                "browser_platform": "Linux x86_64",
+            }
+        )
+
+    if "os_name" in updates and "pc_libra_divert" in params_dict:
+        updates["pc_libra_divert"] = updates["os_name"]
+
+    for key, value in updates.items():
+        if key in params_dict:
+            params_dict[key] = value
+    return params_dict
+
+
 class DouyinWebCrawler:
 
     # 从配置文件中获取抖音的请求头
@@ -80,19 +173,49 @@ class DouyinWebCrawler:
         ua = headers.get("User-Agent", "")
         if "Chrome/90" in ua or not ua:
             ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        request_headers = {
+            "Accept-Language": headers.get("Accept-Language", "zh-CN,zh;q=0.9"),
+            "User-Agent": ua,
+            "Referer": headers.get("Referer", "https://www.douyin.com/"),
+            "Origin": "https://www.douyin.com",
+            "Cookie": headers.get("Cookie", ""),
+        }
+        for k, v in _build_client_hint_headers(ua).items():
+            request_headers.setdefault(k, v)
         kwargs = {
-            "headers": {
-                "Accept-Language": headers.get("Accept-Language", "zh-CN,zh;q=0.9"),
-                "User-Agent": ua,
-                "Referer": headers.get("Referer", "https://www.douyin.com/"),
-                "Cookie": headers.get("Cookie", ""),
-            },
+            "headers": request_headers,
             "proxies": {
                 "http://": proxies.get("http", None) if isinstance(proxies, dict) else None,
                 "https://": proxies.get("https", None) if isinstance(proxies, dict) else None
             },
         }
         return kwargs
+
+    def _sign_request(
+        self,
+        endpoint_url: str,
+        params_dict: dict,
+        kwargs: dict,
+        *,
+        cookie: str | None = None,
+        body: str = "",
+        content_type: str = "",
+        fill_ms_token: bool = True,
+    ) -> str:
+        user_agent = kwargs["headers"]["User-Agent"]
+        _sync_profile_params(params_dict, user_agent)
+        effective_cookie = kwargs["headers"].get("Cookie", "") if cookie is None else cookie
+        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
+            endpoint_url,
+            params_dict,
+            user_agent,
+            cookie=effective_cookie,
+            body=body,
+            content_type=content_type,
+            fill_ms_token=fill_ms_token,
+        )
+        kwargs["headers"].update(extra_headers)
+        return endpoint
 
     "-------------------------------------------------------handler接口列表-------------------------------------------------------"
 
@@ -102,11 +225,9 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = PostDetail(aweme_id=aweme_id)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.POST_DETAIL, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        for key in _POST_DETAIL_DROP_KEYS:
+            params_dict.pop(key, None)
+        endpoint = self._sign_request(DouyinAPIEndpoints.POST_DETAIL, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -117,11 +238,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = UserPost(sec_user_id=sec_user_id, max_cursor=max_cursor, count=count)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.USER_POST, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.USER_POST, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -132,11 +249,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = UserLike(sec_user_id=sec_user_id, max_cursor=max_cursor, count=count)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.USER_FAVORITE_A, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.USER_FAVORITE_A, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -149,14 +262,26 @@ class DouyinWebCrawler:
         kwargs["headers"]["Cookie"] = effective_cookie
         params = UserCollection(cursor=cursor, count=count)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.USER_COLLECTION, params_dict, kwargs["headers"]["User-Agent"], cookie=effective_cookie
+        params_dict.pop("cursor", None)
+        params_dict.pop("count", None)
+        body = urlencode({"count": count, "cursor": cursor})
+        content_type = "application/x-www-form-urlencoded; charset=UTF-8"
+        kwargs["headers"]["Content-Type"] = content_type
+        kwargs["headers"]["Referer"] = (
+            "https://www.douyin.com/user/self?from_tab_name=main&showTab=favorite_collection"
         )
-        kwargs["headers"].update(extra_headers)
+        kwargs["headers"]["x-secsdk-csrf-token"] = "DOWNGRADE"
+        endpoint = self._sign_request(
+            DouyinAPIEndpoints.USER_COLLECTION,
+            params_dict,
+            kwargs,
+            cookie=effective_cookie,
+            body=body,
+            content_type=content_type,
+        )
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
-            response = await crawler.fetch_post_json(endpoint)
+            response = await crawler.fetch_post_json(endpoint, data=body)
         return response
 
     # 获取用户合辑作品数据
@@ -164,11 +289,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = UserMix(mix_id=mix_id, cursor=cursor, count=count)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.MIX_AWEME, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.MIX_AWEME, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -179,10 +300,9 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = UserLive(web_rid=webcast_id, room_id_str=room_id_str)
         params_dict = params.dict()
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.LIVE_INFO, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
+        endpoint = self._sign_request(
+            DouyinAPIEndpoints.LIVE_INFO, params_dict, kwargs, fill_ms_token=False
         )
-        kwargs["headers"].update(extra_headers)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -193,10 +313,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = UserLive2(room_id=room_id)
         params_dict = params.dict()
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.LIVE_INFO_ROOM_ID, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.LIVE_INFO_ROOM_ID, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -207,10 +324,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = LiveRoomRanking(room_id=room_id, rank_type=rank_type)
         params_dict = params.dict()
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.LIVE_GIFT_RANK, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.LIVE_GIFT_RANK, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -221,11 +335,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = UserProfile(sec_user_id=sec_user_id)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.USER_DETAIL, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.USER_DETAIL, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -236,11 +346,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = PostComments(aweme_id=aweme_id, cursor=cursor, count=count)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.POST_COMMENT, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.POST_COMMENT, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -251,11 +357,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = PostCommentsReply(item_id=item_id, comment_id=comment_id, cursor=cursor, count=count)
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.POST_COMMENT_REPLY, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.POST_COMMENT_REPLY, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)
@@ -266,11 +368,7 @@ class DouyinWebCrawler:
         kwargs = await self.get_douyin_headers()
         params = BaseRequestModel()
         params_dict = params.dict()
-        params_dict["msToken"] = ''
-        endpoint, extra_headers = BogusManager.sign_douyin_endpoint(
-            DouyinAPIEndpoints.DOUYIN_HOT_SEARCH, params_dict, kwargs["headers"]["User-Agent"], cookie=kwargs["headers"].get("Cookie", "")
-        )
-        kwargs["headers"].update(extra_headers)
+        endpoint = self._sign_request(DouyinAPIEndpoints.DOUYIN_HOT_SEARCH, params_dict, kwargs)
         base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
         async with base_crawler as crawler:
             response = await crawler.fetch_get_json(endpoint)

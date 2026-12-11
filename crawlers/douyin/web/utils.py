@@ -40,7 +40,7 @@ import time
 import urllib
 from pathlib import Path
 from typing import Union
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode, quote, unquote
 
 # import execjs
 import httpx
@@ -48,7 +48,11 @@ import qrcode
 import yaml
 
 from crawlers.douyin.web.xbogus import XBogus as XB
-from crawlers.douyin.web.abogus import ABogus as AB
+from crawlers.douyin.web.abogus import (
+    ABogus as AB,
+    DEFAULT_BROWSER_INFO,
+    browser_info_from_screen,
+)
 from crawlers.douyin.web import websign
 
 from crawlers.utils.api_exceptions import (
@@ -218,6 +222,12 @@ class VerifyFpManager:
         return cls.gen_verify_fp()
 
 
+def _split_pair(part: str) -> tuple[str, str]:
+    """将 ``k=v`` 拆分并解码为原始键值对，避免后续签名重新编码时出现二次编码。"""
+    name, _, value = part.partition("=")
+    return unquote(name), unquote(value)
+
+
 class BogusManager:
 
     # 字符串方法生成X-Bogus参数
@@ -281,7 +291,7 @@ class BogusManager:
         if not isinstance(params, dict):
             raise TypeError("参数必须是字典类型")
 
-        query = "&".join(f"{quote(str(k), safe='')}={quote(str(v), safe='')}" for k, v in params.items())
+        query = urlencode(params)
         try:
             ab_value = AB(user_agent=user_agent).get_value(query)
         except Exception as e:
@@ -290,14 +300,25 @@ class BogusManager:
         return quote(ab_value, safe='')
 
     @classmethod
-    def sign_douyin_endpoint(cls, base_endpoint: str, params: dict, user_agent: str, cookie: str = "") -> tuple[str, dict]:
+    def sign_douyin_endpoint(
+        cls,
+        base_endpoint: str,
+        params: dict,
+        user_agent: str,
+        cookie: str = "",
+        body: str = "",
+        content_type: str = "",
+        fill_ms_token: bool = True,
+    ) -> tuple[str, dict]:
         """
-        完整的抖音端点签名：计算 A-Bogus，若 Cookie 中有 uifid 则附加 x-secsdk-web-signature 及配套请求头
+        完整的抖音端点签名：补充 msToken、同步屏幕指纹计算 A-Bogus，
+        若 Cookie 中有 uifid 则按原始参数解码后附加 x-secsdk-web-signature 及配套请求头。
         返回 (final_url, extra_headers)
         """
         if not isinstance(params, dict):
             raise TypeError("参数必须是字典类型")
 
+        sign_params = dict(params)
         cookie_jar = {}
         if cookie:
             for item in cookie.split(";"):
@@ -305,9 +326,26 @@ class BogusManager:
                     k, v = item.strip().split("=", 1)
                     cookie_jar[k] = v
 
-        query = "&".join(f"{quote(str(k), safe='')}={quote(str(v), safe='')}" for k, v in params.items())
+        if fill_ms_token and not sign_params.get("msToken"):
+            sign_params["msToken"] = cookie_jar.get("msToken") or TokenManager.gen_false_msToken()
+
+        browser_info = DEFAULT_BROWSER_INFO
+        screen_width = sign_params.get("screen_width")
+        screen_height = sign_params.get("screen_height")
+        browser_platform = sign_params.get("browser_platform")
+        if screen_width is not None and screen_height is not None and browser_platform:
+            try:
+                browser_info = browser_info_from_screen(
+                    int(screen_width), int(screen_height), str(browser_platform)
+                )
+            except (TypeError, ValueError):
+                browser_info = DEFAULT_BROWSER_INFO
+
+        query = urlencode(sign_params)
         try:
-            ab_value = AB(user_agent=user_agent).get_value(query)
+            ab_value = AB(user_agent=user_agent, browser_info=browser_info).get_value(
+                query, body=body, content_type=content_type
+            )
         except Exception as e:
             raise RuntimeError(f"生成A-Bogus失败: {e}")
 
@@ -315,12 +353,16 @@ class BogusManager:
         extra_headers = {}
         uifid = websign.pick_uifid(cookie_jar)
         if uifid:
-            pairs = [part.split("=", 1) for part in full_query.split("&") if part]
-            pairs = [(p[0], p[1] if len(p) > 1 else "") for p in pairs]
+            pairs = [_split_pair(part) for part in full_query.split("&") if part]
             verify_fp = cookie_jar.get(websign.VERIFY_FP_COOKIE)
             if verify_fp:
                 for name in websign.VERIFY_FP_PARAMS:
-                    pairs.append((name, verify_fp))
+                    for idx, (existing_name, _) in enumerate(pairs):
+                        if existing_name == name:
+                            pairs[idx] = (name, verify_fp)
+                            break
+                    else:
+                        pairs.append((name, verify_fp))
             full_query, signature, extra_headers = websign.sign(pairs, uifid)
 
         separator = "&" if "?" in base_endpoint else "?"
